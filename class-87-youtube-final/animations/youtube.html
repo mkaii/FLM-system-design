@@ -1,0 +1,663 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube Design Flow</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --text:#e6edf3; --muted:#9aa7b4; --accent:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display:flex; align-items:center; gap:16px; padding:10px 18px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:17px; margin:0; }
+  #steps { display:flex; flex-wrap:wrap; gap:4px; flex:1; }
+  #steps button { background:var(--panel); color:var(--muted); border:1px solid var(--line); border-radius:6px; padding:3px 8px; font-size:12px; cursor:pointer; }
+  #steps button.on { background:var(--accent); color:#000; border-color:var(--accent); }
+  main { display:grid; grid-template-columns: 1fr 380px; gap:0; height:calc(100vh - 52px); }
+  #stageWrap { padding:8px; min-width:0; }
+  svg { width:100%; height:100%; display:block; }
+  aside { border-left:1px solid var(--line); padding:14px 16px; overflow:auto; display:flex; flex-direction:column; gap:10px; }
+  #stepTitle { font-size:18px; font-weight:700; margin:0; }
+  #narr { margin:0; padding-left:18px; }
+  #narr li { margin:4px 0; }
+  #side { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; font:12.5px/1.5 ui-monospace, Menlo, monospace; white-space:pre; overflow:auto; color:#c9d1d9; }
+  #side:empty { display:none; }
+  .ctrl { display:flex; gap:6px; flex-wrap:wrap; }
+  .ctrl button, .ctrl select { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 10px; cursor:pointer; font-size:13px; }
+  .ctrl button.primary { background:var(--accent); color:#000; border-color:var(--accent); font-weight:600; }
+  .hint { color:var(--muted); font-size:12px; }
+
+  .node rect { fill:var(--panel); stroke-width:1.5; }
+  .node.hl rect { stroke-width:3.5; filter:drop-shadow(0 0 6px currentColor); }
+  .node .title { fill:var(--text); font-size:14px; font-weight:700; text-anchor:middle; }
+  .node .body { fill:var(--muted); font:11.5px ui-monospace, Menlo, monospace; }
+  .node.hl .body { fill:#e6edf3; }
+  .trail { stroke-width:2; stroke-dasharray:5 5; opacity:.55; }
+  .trail.done { opacity:.22; }
+  .link { stroke:#3b4450; stroke-width:1.5; stroke-dasharray:4 4; }
+  .pkt { fill:#fff; font-size:12px; font-weight:700; paint-order:stroke; stroke:#0d1117; stroke-width:4px; }
+  .xmark { stroke:#ff5c5c; stroke-width:6; stroke-linecap:round; }
+  .tag { font-size:12px; font-weight:700; paint-order:stroke; stroke:#0d1117; stroke-width:4px; }
+  .job { fill:#ffd166; }
+</style>
+</head>
+<body>
+<header>
+  <h1>YouTube: upload → transcode → stream → likes</h1>
+  <div id="steps"></div>
+</header>
+<main>
+  <div id="stageWrap">
+    <svg id="svg" viewBox="0 0 1400 780">
+      <g id="links"></g>
+      <g id="base"></g>
+      <g id="dyn"></g>
+    </svg>
+  </div>
+  <aside>
+    <div class="ctrl">
+      <button id="prev">◀ Prev</button>
+      <button id="replay">↻ Replay</button>
+      <button id="next" class="primary">Next ▶</button>
+      <button id="play">▶▶ Play all</button>
+      <select id="speed">
+        <option value="0.6">0.6×</option>
+        <option value="1" selected>1×</option>
+        <option value="1.6">1.6×</option>
+      </select>
+    </div>
+    <div class="hint">Keys: ← → to move, R to replay</div>
+    <h2 id="stepTitle"></h2>
+    <ul id="narr"></ul>
+    <div id="side"></div>
+  </aside>
+</main>
+
+<script>
+const NS = 'http://www.w3.org/2000/svg';
+const $ = s => document.querySelector(s);
+const base = $('#base'), dyn = $('#dyn'), links = $('#links');
+const N = {};
+let token = 0, speed = 1, cur = 0, playing = false;
+
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+// ---------- nodes ----------
+function node(id, x, y, w, h, title, color) {
+  const g = el('g', { class: 'node', style: 'color:' + color }, base);
+  el('rect', { x, y, width: w, height: h, rx: 10, stroke: color }, g);
+  const t = el('text', { x: x + w / 2, y: y + 20, class: 'title' }, g);
+  t.textContent = title;
+  const b = el('text', { x: x + 10, y: y + 40, class: 'body' }, g);
+  N[id] = { x, y, w, h, g, body: b, color };
+}
+node('client', 30, 330, 165, 105, '📱 Client (India)', '#7ee787');
+node('lb', 230, 345, 120, 70, 'Load Balancer', '#8b949e');
+node('gw', 385, 345, 165, 70, 'API Gateway', '#8b949e');
+node('video', 590, 170, 210, 110, 'Video Service', '#58a6ff');
+node('likesvc', 590, 560, 210, 90, 'Like / Comment Svc', '#58a6ff');
+node('metadb', 840, 20, 215, 125, 'Metadata DB', '#d2a8ff');
+node('s3', 840, 185, 215, 270, 'AWS S3 (US)', '#ffa657');
+node('redis', 840, 495, 215, 80, 'Redis', '#ff7b72');
+node('cass', 840, 605, 215, 160, 'Cassandra', '#d2a8ff');
+node('orch', 1090, 20, 190, 90, 'Orchestrator', '#79c0ff');
+node('evq', 1090, 125, 190, 50, 'video-uploaded-q', '#f2cc60');
+node('rmq', 1090, 195, 190, 160, 'RabbitMQ', '#f2cc60');
+node('w1', 1295, 195, 95, 48, 'Worker 1', '#56d4dd');
+node('w2', 1295, 251, 95, 48, 'Worker 2', '#56d4dd');
+node('w3', 1295, 307, 95, 48, 'Worker 3', '#56d4dd');
+node('cdn', 215, 600, 220, 110, '🌐 CDN edge (Delhi)', '#3fb950');
+
+const DEFAULT = {
+  gw: ['body limit ~10 MB'],
+  rmq: ['transcode-jobs-q'],
+  w1: ['ffmpeg'], w2: ['ffmpeg'], w3: ['ffmpeg'],
+};
+
+function lines(id, arr) {
+  const n = N[id];
+  n.body.textContent = '';
+  arr.forEach((s, i) => {
+    const ts = el('tspan', { x: n.x + 10, dy: i ? 15 : 0 }, n.body);
+    ts.textContent = s;
+  });
+}
+function hl(...ids) { ids.forEach(id => N[id].g.classList.add('hl')); }
+
+// ---------- geometry ----------
+function center(id) { const n = N[id]; return { x: n.x + n.w / 2, y: n.y + n.h / 2 }; }
+function edgePt(id, to) {
+  const n = N[id], c = center(id);
+  const dx = to.x - c.x, dy = to.y - c.y;
+  if (!dx && !dy) return c;
+  const s = Math.min((n.w / 2) / Math.abs(dx || 1e-9), (n.h / 2) / Math.abs(dy || 1e-9));
+  return { x: c.x + dx * s, y: c.y + dy * s };
+}
+
+// ---------- animation helpers (reject when the step changes) ----------
+const CANCEL = 'cancel';
+function wait(ms) {
+  const tok = token;
+  return new Promise((res, rej) => setTimeout(() => tok === token ? res() : rej(CANCEL), ms / speed));
+}
+function fly(a, b, label, color = '#ffd166', ms = 1000) {
+  const tok = token;
+  return new Promise((res, rej) => {
+    const p1 = edgePt(a, center(b)), p2 = edgePt(b, center(a));
+    const g = el('g', {}, dyn);
+    const line = el('line', { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, class: 'trail', stroke: color }, g);
+    const c = el('circle', { r: 8, fill: color }, g);
+    const t = el('text', { class: 'pkt' }, g);
+    t.textContent = label;
+    const t0 = performance.now();
+    function f(now) {
+      if (tok !== token) { g.remove(); return rej(CANCEL); }
+      const k = Math.min(1, (now - t0) * speed / ms);
+      const x = p1.x + (p2.x - p1.x) * k, y = p1.y + (p2.y - p1.y) * k;
+      c.setAttribute('cx', x); c.setAttribute('cy', y);
+      t.setAttribute('x', x + 11); t.setAttribute('y', y - 11);
+      if (k < 1) requestAnimationFrame(f);
+      else { c.remove(); t.remove(); line.setAttribute('class', 'trail done'); res(); }
+    }
+    requestAnimationFrame(f);
+  });
+}
+async function chain(ids, label, color, ms = 650) {
+  for (let i = 0; i < ids.length - 1; i++) await fly(ids[i], ids[i + 1], label, color, ms);
+}
+function xmark(id) {
+  const c = center(id);
+  el('line', { x1: c.x - 22, y1: c.y - 22, x2: c.x + 22, y2: c.y + 22, class: 'xmark' }, dyn);
+  el('line', { x1: c.x + 22, y1: c.y - 22, x2: c.x - 22, y2: c.y + 22, class: 'xmark' }, dyn);
+}
+function tag(id, text, color = '#ff7b72', dy = -10) {
+  const n = N[id];
+  const t = el('text', { x: n.x + n.w / 2, y: n.y + dy, class: 'tag', fill: color, 'text-anchor': 'middle' }, dyn);
+  t.textContent = text;
+  return t;
+}
+function queue(n) {
+  dyn.querySelectorAll('.job').forEach(j => j.remove());
+  const r = N.rmq, show = Math.min(n, 30);
+  for (let i = 0; i < show; i++) {
+    el('rect', { class: 'job', x: r.x + 12 + (i % 10) * 17, y: r.y + 80 + Math.floor(i / 10) * 17, width: 13, height: 13, rx: 2 }, dyn);
+  }
+  lines('rmq', ['transcode-jobs-q', 'jobs waiting: ' + n]);
+}
+function link(a, b) {
+  const p1 = edgePt(a, center(b)), p2 = edgePt(b, center(a));
+  el('line', { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, class: 'link' }, dyn);
+}
+
+// ---------- steps ----------
+const STEPS = [
+  {
+    t: 'Requirements & scale',
+    n: ['Functional: ① upload a video ② watch (stream) a video',
+        'Out of scope: search, subscribe, notifications, watch later',
+        'Availability > Consistency: a new video can appear a bit later for others (eventual consistency)'],
+    side:
+`Scale
+  1B users → 10% watching at once = 100M
+  10% of them upload           = 10M uploaders
+
+Non-functional
+  Scalability      100M viewers at once
+  Fault tolerance  upload resumes, never restarts
+  Latency          playback starts < 500 ms
+  Durability       files up to 256 GB
+                   (server request limit ~10 MB)
+
+CAP → A > C  (eventual consistency)`,
+    async run() { hl('client'); lines('client', ['wants to upload', 'and to watch']); }
+  },
+  {
+    t: 'Naive upload fails',
+    n: ['POST /videos with the whole video in the request body',
+        'API Gateway limits the body to ~10 MB; a 256 GB upload would hold a server for an hour',
+        'Fix: send the file straight to S3 with a pre-signed URL'],
+    side: `POST /videos
+{ "video": <256 GB of bytes> }   ✗`,
+    async run() {
+      hl('client', 'gw'); lines('client', ['video: 256 GB']);
+      await chain(['client', 'lb', 'gw'], '256 GB', '#ff7b72');
+      xmark('gw'); tag('gw', '413 too large', '#ff7b72');
+    }
+  },
+  {
+    t: 'Ask for upload URLs (metadata only)',
+    n: ['Client sends only the metadata (title, size)',
+        'Video Service starts a multipart upload in S3 → gets an uploadId',
+        'It signs one pre-signed URL per part and saves the upload in the DB'],
+    side:
+`How many URLs?  file size ÷ part size
+   1 GB ÷ 10 MB  = 100 URLs
+ 256 GB ÷ 10 MB  = 25,600 URLs
+(S3: parts 5 MB–5 GB, max 10,000 parts
+ → bigger files use bigger parts)
+
+Signing happens on the server itself
+(no S3 call per URL)`,
+    async run() {
+      hl('client', 'video', 's3', 'metadb');
+      await chain(['client', 'lb', 'gw', 'video'], 'POST /videos {title,size}', '#7ee787');
+      await fly('video', 's3', 'CreateMultipartUpload', '#ffa657');
+      await fly('s3', 'video', 'uploadId = U1', '#ffa657');
+      lines('video', ['uploadId U1', 'signs 100 URLs']);
+      await fly('video', 'metadb', 'save upload', '#d2a8ff');
+      lines('metadb', ['video 42: UPLOADING', 'uploadId: U1', 'p1 ✗ p2 ✗ p3 ✗ … p100 ✗']);
+    }
+  },
+  {
+    t: 'Pre-signed URLs go back to the client',
+    n: ['The response carries the list of 100 URLs', 'Each URL lets the client PUT one part directly into S3, for a limited time'],
+    side: `https://s3…/raw/42?uploadId=U1&partNumber=1&X-Amz-Signature=…
+https://s3…/raw/42?uploadId=U1&partNumber=2&X-Amz-Signature=…
+…`,
+    async run() {
+      hl('client', 'video');
+      lines('metadb', ['video 42: UPLOADING', 'uploadId: U1', 'p1 ✗ p2 ✗ p3 ✗ … p100 ✗']);
+      await chain(['video', 'gw', 'lb', 'client'], '100 pre-signed URLs', '#58a6ff');
+      lines('client', ['has URLs p1…p100', 'parts: 10 MB each']);
+    }
+  },
+  {
+    t: 'Client uploads parts straight to S3',
+    n: ['Parts go client → S3 directly: no load balancer, no gateway, no service',
+        'S3 returns an ETag per part',
+        'Client reports the ETags; the DB marks those parts done'],
+    side: `uploadId U1 → [ p1 ✓  p2 ✓  p3 ✓  p4 …  p100 ]`,
+    async run() {
+      hl('client', 's3');
+      lines('metadb', ['video 42: UPLOADING', 'uploadId: U1', 'p1 ✗ p2 ✗ p3 ✗ … p100 ✗']);
+      link('client', 's3');
+      for (const p of ['p1', 'p2', 'p3']) {
+        await fly('client', 's3', p + ' (10 MB)', '#7ee787', 800);
+        await fly('s3', 'client', 'ETag ' + p, '#ffa657', 500);
+      }
+      lines('s3', ['raw/42 (upload U1)', 'p1 ✓ p2 ✓ p3 ✓']);
+      await chain(['client', 'lb', 'gw', 'video'], 'ETags p1–p3', '#7ee787', 500);
+      await fly('video', 'metadb', 'mark done', '#d2a8ff', 500);
+      lines('metadb', ['video 42: UPLOADING', 'uploadId: U1', 'p1–p3 ✓  p4…p100 ✗']);
+    }
+  },
+  {
+    t: 'Network drops → resume, don\'t restart',
+    n: ['p4 fails half-way',
+        'Client asks which parts are done; p1–p3 are already safe in S3 under uploadId U1',
+        'Only p4 is sent again (expired URLs? ask for fresh ones)'],
+    side: `Before: p1 ✓  p2 ✓  p3 ✓  p4 ✗
+After : p1 ✓  p2 ✓  p3 ✓  p4 ✓  → continue p5…`,
+    async run() {
+      hl('client', 's3', 'metadb');
+      lines('s3', ['raw/42 (upload U1)', 'p1 ✓ p2 ✓ p3 ✓']);
+      lines('metadb', ['video 42: UPLOADING', 'uploadId: U1', 'p1–p3 ✓  p4…p100 ✗']);
+      link('client', 's3');
+      await fly('client', 's3', 'p4 … 📶✗ network drop', '#ff7b72', 1100);
+      tag('client', 'connection lost', '#ff7b72');
+      await wait(700);
+      await chain(['client', 'lb', 'gw', 'video', 'metadb'], 'which parts done?', '#7ee787', 450);
+      await fly('metadb', 'video', 'p1–p3 ✓', '#d2a8ff', 500);
+      await chain(['video', 'gw', 'lb', 'client'], 'resume from p4', '#58a6ff', 450);
+      await fly('client', 's3', 'p4 again', '#7ee787', 800);
+      lines('s3', ['raw/42 (upload U1)', 'p1 ✓ p2 ✓ p3 ✓ p4 ✓ …']);
+    }
+  },
+  {
+    t: 'Complete the upload',
+    n: ['After the last part, the client calls CompleteMultipartUpload',
+        'S3 joins all parts into one file: raw/42.mp4'],
+    side: `CompleteMultipartUpload
+  uploadId U1
+  parts: [ {1, ETag1}, {2, ETag2}, … {100, ETag100} ]`,
+    async run() {
+      hl('client', 's3');
+      link('client', 's3');
+      await fly('client', 's3', 'CompleteMultipartUpload', '#7ee787');
+      lines('s3', ['raw/42.mp4  (1 GB, joined)']);
+      tag('s3', '✓ one file', '#3fb950');
+    }
+  },
+  {
+    t: 'S3 event → Orchestrator',
+    n: ['S3 fires a "file uploaded" event into video-uploaded-q',
+        'The Orchestrator (the manager) reads it and marks the video PROCESSING'],
+    side: `video-uploaded-q message
+{ "videoId": 42, "file": "raw/42.mp4" }`,
+    async run() {
+      hl('s3', 'evq', 'orch');
+      lines('s3', ['raw/42.mp4  (1 GB, joined)']);
+      await fly('s3', 'evq', 'file uploaded: 42', '#ffa657');
+      await fly('evq', 'orch', 'video 42', '#f2cc60');
+      lines('orch', ['video 42: PROCESSING']);
+      await fly('orch', 'metadb', 'PROCESSING', '#79c0ff');
+      lines('metadb', ['video 42: PROCESSING', 'raw: raw/42.mp4']);
+    }
+  },
+  {
+    t: 'Split into chunks, create 600 jobs',
+    n: ['Orchestrator cuts the video into 4-second chunks (ffmpeg, at keyframes) and saves them in S3',
+        'One job per chunk per resolution goes into RabbitMQ'],
+    side:
+`10 min video = 600 sec
+600 sec ÷ 4 sec      = 150 chunks
+resolutions          = 360p, 480p, 720p, 4K  (4)
+150 × 4              = 600 transcode jobs
+
+job = { videoId: 42, chunk: 7, res: "720p" }`,
+    async run() {
+      hl('orch', 's3', 'rmq');
+      lines('orch', ['video 42: PROCESSING']);
+      lines('s3', ['raw/42.mp4']);
+      await fly('orch', 's3', 'split → 150 chunks', '#79c0ff');
+      lines('s3', ['raw/42.mp4', 'chunks/001…150 (4 s each)']);
+      for (let i = 1; i <= 3; i++) { await fly('orch', 'rmq', 'job ' + i, '#ffd166', 450); queue(i); }
+      await fly('orch', 'rmq', '… job 600', '#ffd166', 450);
+      queue(600);
+      lines('orch', ['video 42: PROCESSING', 'jobs created: 600']);
+    }
+  },
+  {
+    t: 'Workers compete for jobs (RabbitMQ)',
+    n: ['Any free worker takes the next job; the queue does not wait for anyone\'s ack',
+        'Worker 2 got a slow 4K chunk; Workers 1 and 3 keep taking new jobs',
+        'Ack → job deleted. Worker crashes without ack → job goes to another worker'],
+    side:
+`Why not Kafka here?
+  Kafka: 1 consumer per partition, offset moves in order
+    partition: [p3][p2][p1 slow…]
+    p1 slow → p2, p3 WAIT behind it
+  RabbitMQ: competing consumers
+    job 2 slow → only Worker 2 busy
+    acks in any order, per message
+  Job done = useless later → no replay needed`,
+    async run() {
+      hl('rmq', 'w1', 'w2', 'w3');
+      lines('orch', ['video 42: PROCESSING', 'jobs created: 600']);
+      queue(600);
+      await Promise.all([
+        fly('rmq', 'w1', 'job 1 (360p)', '#ffd166', 700),
+        fly('rmq', 'w2', 'job 2 (4K)', '#ffd166', 700),
+        fly('rmq', 'w3', 'job 3 (720p)', '#ffd166', 700),
+      ]);
+      queue(597);
+      lines('w1', ['job 1…']); lines('w2', ['4K slow 🐢']); lines('w3', ['job 3…']);
+      await wait(600);
+      await Promise.all([fly('w1', 'rmq', 'ack 1', '#3fb950', 600), fly('w3', 'rmq', 'ack 3', '#3fb950', 600)]);
+      lines('w1', ['job 1 ✓']); lines('w3', ['job 3 ✓']);
+      await Promise.all([fly('rmq', 'w1', 'job 4', '#ffd166', 600), fly('rmq', 'w3', 'job 5', '#ffd166', 600)]);
+      queue(595);
+      lines('w1', ['job 4…']); lines('w3', ['job 5…']);
+      await wait(500);
+      await Promise.all([fly('w1', 'rmq', 'ack 4', '#3fb950', 600), fly('w3', 'rmq', 'ack 5', '#3fb950', 600)]);
+      lines('w1', ['job 4 ✓']); lines('w3', ['job 5 ✓']);
+      await fly('w2', 'rmq', 'ack 2 (finally)', '#3fb950', 700);
+      lines('w2', ['job 2 ✓']);
+    }
+  },
+  {
+    t: 'Transcoded chunks go to S3',
+    n: ['Each worker: download chunk → decode → re-encode at its resolution → upload to S3',
+        'Each worker tells the Orchestrator "done"; it counts up to 600'],
+    side: `S3 after transcoding
+  videos/42/360p/seg_001.ts … seg_150.ts
+  videos/42/480p/seg_001.ts …
+  videos/42/720p/seg_001.ts …
+  videos/42/4k/seg_001.ts …`,
+    async run() {
+      hl('w1', 'w2', 'w3', 's3', 'orch');
+      queue(0);
+      await Promise.all([
+        fly('w1', 's3', '360p seg', '#56d4dd', 900),
+        fly('w2', 's3', '4K seg', '#56d4dd', 900),
+        fly('w3', 's3', '720p seg', '#56d4dd', 900),
+      ]);
+      lines('s3', ['raw/42.mp4', 'chunks/001…150', '360p/seg_001…150.ts', '480p/seg_001…150.ts', '720p/seg_001…150.ts', '4k/seg_001…150.ts']);
+      await Promise.all([fly('w1', 'orch', 'done', '#3fb950', 700), fly('w3', 'orch', 'done', '#3fb950', 700)]);
+      lines('orch', ['video 42: PROCESSING', 'done: 600 / 600 ✓']);
+    }
+  },
+  {
+    t: 'Write manifests, mark READY',
+    n: ['Orchestrator writes 1 master manifest + 1 sub-manifest per resolution into S3',
+        'DB: status READY + manifest URL → the video is now watchable'],
+    side:
+`master.m3u8
+ ├─ 360p/index.m3u8 → seg_001.ts, seg_002.ts …
+ ├─ 480p/index.m3u8 → seg_001.ts …
+ ├─ 720p/index.m3u8 → seg_001.ts …
+ └─ 4k/index.m3u8   → seg_001.ts …
+
+720p/index.m3u8
+  #EXTINF:4.0,
+  seg_001.ts
+  #EXTINF:4.0,
+  seg_002.ts …`,
+    async run() {
+      hl('orch', 's3', 'metadb');
+      lines('orch', ['video 42: PROCESSING', 'done: 600 / 600 ✓']);
+      lines('s3', ['raw/42.mp4', '360p 480p 720p 4k segs']);
+      await fly('orch', 's3', 'master.m3u8 + 4 sub-manifests', '#79c0ff');
+      lines('s3', ['360p 480p 720p 4k segs', 'master.m3u8', '4 sub-manifests (index.m3u8)']);
+      await fly('orch', 'metadb', 'READY', '#3fb950');
+      lines('metadb', ['video 42: READY ✓', 'manifestUrl:', '  …/42/master.m3u8']);
+    }
+  },
+  {
+    t: 'Watch: get the manifest URL',
+    n: ['Viewer opens the video: GET /videos/42', 'Video Service reads metadata and returns title + manifest URL'],
+    side: `GET /videos/42
+200 OK
+{ "title": "...", "manifestUrl": "https://cdn…/42/master.m3u8" }`,
+    async run() {
+      hl('client', 'video', 'metadb');
+      lines('client', ['viewer']);
+      lines('metadb', ['video 42: READY ✓', 'manifestUrl:', '  …/42/master.m3u8']);
+      await chain(['client', 'lb', 'gw', 'video'], 'GET /videos/42', '#7ee787', 550);
+      await fly('video', 'metadb', 'read', '#d2a8ff', 500);
+      await fly('metadb', 'video', 'manifestUrl', '#d2a8ff', 500);
+      await chain(['video', 'gw', 'lb', 'client'], 'manifestUrl', '#58a6ff', 550);
+      lines('client', ['manifestUrl ✓']);
+    }
+  },
+  {
+    t: 'CDN: files come from a nearby edge',
+    n: ['First viewer in Delhi: CDN does not have it (MISS) → fetches from S3 in the US once',
+        'Next viewers: served from the Delhi edge (HIT), ~10 ms instead of ~250 ms',
+        'Why not Redis? Redis = small values in RAM near your backend; CDN = big files on 1000s of edges near users'],
+    side: `Response headers (DevTools → Network → Headers)
+  x-served-by: cache-del-…   ← Delhi edge
+  x-cache: HIT
+  age: 2450`,
+    async run() {
+      hl('client', 'cdn', 's3');
+      lines('cdn', ['empty']);
+      await fly('client', 'cdn', 'GET master.m3u8', '#7ee787', 700);
+      tag('cdn', 'MISS', '#ff7b72', 125);
+      await fly('cdn', 's3', 'fetch (US, ~250 ms)', '#3fb950', 1000);
+      await fly('s3', 'cdn', 'master.m3u8', '#ffa657', 1000);
+      lines('cdn', ['master.m3u8 (cached)']);
+      await fly('cdn', 'client', 'master.m3u8', '#3fb950', 700);
+      await wait(500);
+      dyn.querySelectorAll('.tag').forEach(t => t.remove());
+      await fly('client', 'cdn', 'next viewer', '#7ee787', 600);
+      tag('cdn', 'HIT ~10 ms', '#3fb950', 125);
+      await fly('cdn', 'client', 'master.m3u8', '#3fb950', 600);
+    }
+  },
+  {
+    t: 'Streaming: segment by segment (adaptive bitrate)',
+    n: ['Player reads master → picks a quality → reads that sub-manifest → fetches .ts segments one by one',
+        'Starts low (360p) for a fast start, switches to 720p when the network is good',
+        'Seek to 5:00 → fetch only the segments near 5:00'],
+    side: `Playback timeline
+  seg_001  360p   (fast start)
+  seg_002  720p   (network good → switch)
+  seg_003  720p
+  …  keeps ~30 s buffered ahead`,
+    async run() {
+      hl('client', 'cdn');
+      lines('cdn', ['master.m3u8', '360p/ 720p/ segments']);
+      await fly('client', 'cdn', '360p/index.m3u8', '#7ee787', 600);
+      await fly('cdn', 'client', 'list of .ts', '#3fb950', 600);
+      await fly('client', 'cdn', 'seg_001 (360p)', '#7ee787', 600);
+      await fly('cdn', 'client', '▶ seg_001', '#3fb950', 600);
+      lines('client', ['playing 360p']);
+      await fly('client', 'cdn', 'seg_002 (720p)', '#7ee787', 600);
+      await fly('cdn', 'client', '▶ seg_002', '#3fb950', 600);
+      lines('client', ['playing 720p', 'buffer ahead ~30 s']);
+      await fly('client', 'cdn', 'seg_003 (720p)', '#7ee787', 600);
+      await fly('cdn', 'client', '▶ seg_003', '#3fb950', 600);
+    }
+  },
+  {
+    t: 'Like a video',
+    n: ['One API call to the Like Service',
+        '① Write the row (vid, uid, ts) to Cassandra = source of truth (blocks double likes)',
+        '② INCR likes:42 in Redis  ③ 200 OK'],
+    side:
+`Cassandra likes  (partition = videoId)
+  vid  uid  ts
+  42   5    10:01
+  42   7    10:03   ← new
+
+Redis
+  likes:42 → 1,002
+
+Why not SELECT COUNT(*) FROM likes WHERE vid=42 ?
+  millions of rows on every page view → read-heavy`,
+    async run() {
+      hl('client', 'likesvc', 'cass', 'redis');
+      lines('redis', ['likes:42 = 1,001']);
+      lines('cass', ['likes: (42, 5, 10:01)']);
+      await chain(['client', 'lb', 'gw', 'likesvc'], 'POST /videos/42/like', '#7ee787', 550);
+      await fly('likesvc', 'cass', '(42, u7, ts)', '#d2a8ff', 700);
+      lines('cass', ['likes: (42, 5, 10:01)', '       (42, 7, 10:03) ✓']);
+      await fly('likesvc', 'redis', 'INCR likes:42', '#ff7b72', 700);
+      lines('redis', ['likes:42 = 1,002']);
+      await chain(['likesvc', 'gw', 'lb', 'client'], '200 OK 👍', '#58a6ff', 500);
+    }
+  },
+  {
+    t: 'Read the like count (cache-aside)',
+    n: ['Hit: Redis has likes:42 → return it',
+        'Miss (evicted / Redis restarted): read the counter from the DB, SET it back in Redis',
+        'Count may lag a few seconds → fine, A > C'],
+    side: `GET likes:42        → HIT  1,002
+(key evicted)
+GET likes:42        → MISS
+DB counter for 42   → 1,002
+SET likes:42 1002   → cache refilled`,
+    async run() {
+      hl('likesvc', 'redis', 'cass');
+      lines('redis', ['likes:42 = 1,002']);
+      lines('cass', ['likes rows …', 'counter 42 = 1,002']);
+      await fly('likesvc', 'redis', 'GET likes:42', '#ff7b72', 600);
+      await fly('redis', 'likesvc', 'HIT 1,002', '#ff7b72', 600);
+      await wait(500);
+      lines('redis', ['(likes:42 evicted)']);
+      await fly('likesvc', 'redis', 'GET likes:42', '#ff7b72', 600);
+      tag('redis', 'MISS', '#ff7b72', 92);
+      await fly('likesvc', 'cass', 'read counter', '#d2a8ff', 600);
+      await fly('cass', 'likesvc', '1,002', '#d2a8ff', 600);
+      await fly('likesvc', 'redis', 'SET likes:42', '#ff7b72', 600);
+      lines('redis', ['likes:42 = 1,002 (refilled)']);
+    }
+  },
+  {
+    t: 'Comments: content + hierarchy',
+    n: ['One row per comment, partitioned by videoId',
+        'parentId keeps the hierarchy (null = top-level, c1 = reply to c1)',
+        'Username is copied into the row → no join with the users table (denormalized)',
+        'Comment count lives in Redis, same as likes'],
+    side:
+`comments (partition = vid)
+cid  vid  uid  parentId  username  content
+c1   42   1    null      mainak    Hello
+c2   42   5    c1        ravi      Hi!
+c3   42   7    c1        asha      Same
+c4   42   9    c3        neha      👍
+
+Redis: comments:42 → 4`,
+    async run() {
+      hl('client', 'likesvc', 'cass', 'redis');
+      lines('cass', ['c1 u1 null mainak Hello']);
+      lines('redis', ['comments:42 = 1']);
+      await chain(['client', 'lb', 'gw', 'likesvc'], 'POST comment (reply to c1)', '#7ee787', 550);
+      await fly('likesvc', 'cass', 'c2, parent c1, "ravi"', '#d2a8ff', 700);
+      lines('cass', ['c1 u1 null mainak Hello', 'c2 u5 c1   ravi   Hi!']);
+      await fly('likesvc', 'redis', 'INCR comments:42', '#ff7b72', 600);
+      lines('redis', ['comments:42 = 2']);
+      await chain(['likesvc', 'gw', 'lb', 'client'], '201 Created', '#58a6ff', 500);
+    }
+  },
+  {
+    t: 'The whole picture',
+    n: ['Upload: client → (metadata) Video Service → pre-signed URLs → parts straight to S3',
+        'Process: S3 event → Orchestrator → 600 jobs in RabbitMQ → workers → segments + manifests in S3',
+        'Watch: manifest URL from API → manifest + segments from CDN',
+        'Likes/comments: rows in Cassandra, counts in Redis',
+        'Every service runs as many copies behind a load balancer'],
+    side: '',
+    async run() {
+      Object.keys(N).forEach(id => hl(id));
+      [['client','lb'],['lb','gw'],['gw','video'],['gw','likesvc'],['video','metadb'],['video','s3'],['client','s3'],
+       ['s3','evq'],['evq','orch'],['orch','rmq'],['rmq','w1'],['rmq','w2'],['rmq','w3'],['orch','metadb'],
+       ['client','cdn'],['cdn','s3'],['likesvc','redis'],['likesvc','cass']].forEach(([a,b]) => link(a,b));
+      lines('metadb', ['video 42: READY ✓']);
+      lines('s3', ['raw/42.mp4', 'segments + manifests']);
+      lines('redis', ['likes:42, comments:42']);
+      lines('cass', ['likes rows', 'comment rows']);
+      lines('cdn', ['cached .m3u8 + .ts']);
+      queue(0);
+    }
+  },
+];
+
+// ---------- runner ----------
+function resetStage() {
+  dyn.textContent = '';
+  for (const id in N) { N[id].g.classList.remove('hl'); lines(id, DEFAULT[id] || []); }
+}
+async function go(i, autoplay) {
+  cur = Math.max(0, Math.min(STEPS.length - 1, i));
+  token++;
+  const s = STEPS[cur];
+  resetStage();
+  $('#stepTitle').textContent = (cur + 1) + '. ' + s.t;
+  $('#narr').innerHTML = s.n.map(x => '<li>' + x + '</li>').join('');
+  $('#side').textContent = s.side;
+  document.querySelectorAll('#steps button').forEach((b, k) => b.classList.toggle('on', k === cur));
+  try {
+    await s.run();
+    if (autoplay && playing && cur < STEPS.length - 1) { await wait(1800); go(cur + 1, true); }
+    else if (autoplay) { setPlaying(false); }
+  } catch (e) { if (e !== CANCEL) console.error(e); }
+}
+function setPlaying(v) { playing = v; $('#play').textContent = v ? '❚❚ Pause' : '▶▶ Play all'; }
+
+STEPS.forEach((s, i) => {
+  const b = document.createElement('button');
+  b.textContent = i + 1; b.title = s.t;
+  b.onclick = () => { setPlaying(false); go(i); };
+  $('#steps').appendChild(b);
+});
+$('#prev').onclick = () => { setPlaying(false); go(cur - 1); };
+$('#next').onclick = () => { setPlaying(false); go(cur + 1); };
+$('#replay').onclick = () => { setPlaying(false); go(cur); };
+$('#play').onclick = () => { if (playing) { setPlaying(false); token++; } else { setPlaying(true); go(cur, true); } };
+$('#speed').onchange = e => { speed = +e.target.value; };
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight') $('#next').click();
+  else if (e.key === 'ArrowLeft') $('#prev').click();
+  else if (e.key.toLowerCase() === 'r') $('#replay').click();
+});
+go(0);
+</script>
+</body>
+</html>
